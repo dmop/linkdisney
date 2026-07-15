@@ -1,0 +1,6 @@
+{
+  "query": "\"engineer\" + \"remote\" + \"latam\" - \"anywhere in us\" - \"401k\"",
+  "datePosted": "past-24h",
+  "maxPosts": 1000,
+  "headless": false
+}

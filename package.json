@@ -1,0 +1,22 @@
+{
+  "name": "linkdisney",
+  "version": "0.1.0",
+  "description": "Scraper + viewer local de vagas do LinkedIn (Bun + Playwright + React).",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun run server.ts",
+    "dev": "bun --watch run server.ts",
+    "scrape": "bun run scraper.ts"
+  },
+  "dependencies": {
+    "playwright": "^1.49.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1"
+  }
+}

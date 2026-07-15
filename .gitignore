@@ -1,0 +1,17 @@
+# dependencies
+node_modules/
+
+# browser session — CONTAINS YOUR LOGGED-IN LINKEDIN COOKIES. NEVER COMMIT.
+li-profile/
+
+# runtime / generated data
+posts_store.json
+status.json
+debug_page.html
+
+# personal config (ship config.example.json instead)
+config.json
+
+# OS / editor
+.DS_Store
+*.log
