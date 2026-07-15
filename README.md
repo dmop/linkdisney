@@ -105,15 +105,15 @@ Na prática:
 
 ### Exemplos de query
 
-```jsonc
-// Vagas remote de engenharia p/ LATAM, fora vagas US-only e menções a 401k
-"\"engineer\" + \"remote\" + \"latam\" - \"anywhere in us\" - \"401k\""
+```text
+# Vagas remote de engenharia p/ LATAM, fora vagas US-only e menções a 401k
+"engineer" + "remote" + "latam" - "anywhere in us" - "401k"
 
-// Frontend júnior remoto, em português, sem sênior/pleno
-"\"desenvolvedor\" + \"frontend\" + \"remoto\" - \"sênior\" - \"pleno\""
+# Frontend júnior remoto, em português, sem sênior/pleno
+"desenvolvedor" + "frontend" + "remoto" - "sênior" - "pleno"
 
-// Data/ML remoto, sem estágio
-"\"data engineer\" + \"remote\" - \"internship\" - \"estágio\""
+# Data/ML remoto, sem estágio
+"data engineer" + "remote" - "internship" - "estágio"
 ```
 
 ## Configuração
