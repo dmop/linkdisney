@@ -81,6 +81,13 @@ const DEBUG_HTML = here("debug_page.html"); // dump quando 0 posts, p/ ajustar s
 type Post = { text: string; author: string | null; url: string | null };
 type StoredPost = Post & { firstSeen: number; isNew?: boolean };
 
+class NavigationInterruptedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "NavigationInterruptedError";
+  }
+}
+
 // ---------------------------------------------------------------------------
 // QUERY: '+' = incluir (vira keywords), '-' = excluir (filtro client-side)
 // ---------------------------------------------------------------------------
@@ -132,7 +139,34 @@ async function scrollAndCollect(page: Page, max: number): Promise<Post[]> {
 
   while (stable < 8 && iterations < MAX_ITERS) {
     iterations++;
-    const batch = await extractPosts(page);
+    const currentUrl = page.url();
+    if (isAuthBlockedUrl(currentUrl)) {
+      throw new NavigationInterruptedError(
+        `LinkedIn pediu nova validação durante a coleta (${currentUrl}).`
+      );
+    }
+    if (!currentUrl.includes("/search/results/content")) {
+      throw new NavigationInterruptedError(
+        `A busca foi redirecionada para ${currentUrl}.`
+      );
+    }
+
+    let batch: Post[];
+    try {
+      batch = await extractPosts(page);
+    } catch (error) {
+      const message = String(error);
+      if (
+        message.includes("Execution context was destroyed") ||
+        message.includes("Cannot find context") ||
+        message.includes("Target page, context or browser has been closed")
+      ) {
+        throw new NavigationInterruptedError(
+          "O LinkedIn navegou enquanto os posts eram lidos."
+        );
+      }
+      throw error;
+    }
     let added = 0;
     for (const p of batch) {
       const key = p.text.slice(0, 100);
@@ -191,11 +225,31 @@ async function extractPosts(page: Page): Promise<Post[]> {
   return page.evaluate(() => {
     const out: { text: string; author: string | null; url: string | null }[] = [];
 
-    // Cada post é um [role="listitem"] que contém o corpo do texto.
-    const containers = document.querySelectorAll<HTMLElement>('[role="listitem"]');
+    // O LinkedIn mantém mais de uma versão do feed ativa. Coletamos os cards
+    // por seletores semânticos e removemos duplicados por referência.
+    const selectors = [
+      '[role="listitem"]',
+      '[data-view-name="search-entity-result-universal-template"]',
+      ".feed-shared-update-v2",
+      ".occludable-update",
+    ];
+    const containers = [
+      ...new Set(
+        selectors.flatMap((selector) => [
+          ...document.querySelectorAll<HTMLElement>(selector),
+        ])
+      ),
+    ];
 
     for (const el of containers) {
-      const textEl = el.querySelector<HTMLElement>('[data-testid="expandable-text-box"]');
+      const textEl = el.querySelector<HTMLElement>(
+        [
+          '[data-testid="expandable-text-box"]',
+          ".update-components-text",
+          ".feed-shared-update-v2__description",
+          ".break-words",
+        ].join(",")
+      );
       if (!textEl) continue;
 
       let text = (textEl.innerText ?? "").replace(/\u2026\s*more\s*$/i, "").trim();
@@ -203,7 +257,9 @@ async function extractPosts(page: Page): Promise<Post[]> {
 
       // Autor: vem do aria-label do avatar ("View company: X" / "View Y's profile")
       let author: string | null = null;
-      const av = el.querySelector<HTMLElement>('[aria-label^="View "]');
+      const av = el.querySelector<HTMLElement>(
+        '[aria-label^="View "], [aria-label^="Ver "]'
+      );
       if (av) {
         let l = (av.getAttribute("aria-label") ?? "").replace(/^View\s+/, "");
         if (/^company:/i.test(l)) author = l.replace(/^company:\s*/i, "").trim();
@@ -212,7 +268,14 @@ async function extractPosts(page: Page): Promise<Post[]> {
 
       // Sem urn de activity no DOM novo -> usamos o link do autor (perfil/empresa)
       let url: string | null = null;
-      const link = el.querySelector<HTMLAnchorElement>('a[href*="/in/"], a[href*="/company/"]');
+      const link = el.querySelector<HTMLAnchorElement>(
+        [
+          'a[href*="/feed/update/"]',
+          'a[href*="/posts/"]',
+          'a[href*="/in/"]',
+          'a[href*="/company/"]',
+        ].join(",")
+      );
       if (link) url = link.href.split("?")[0];
 
       out.push({ text, author, url });
@@ -225,49 +288,91 @@ async function extractPosts(page: Page): Promise<Post[]> {
 // ---------------------------------------------------------------------------
 // LOGIN
 // ---------------------------------------------------------------------------
+function isAuthBlockedUrl(url: string) {
+  return [
+    "/login",
+    "/authwall",
+    "/uas/",
+    "/checkpoint",
+    "/challenge",
+  ].some((part) => url.includes(part));
+}
+
+async function hasAuthenticatedCookie(context: BrowserContext) {
+  const cookies = await context.cookies("https://www.linkedin.com");
+  return cookies.some(
+    (cookie) => cookie.name === "li_at" && cookie.value.length > 20
+  );
+}
+
+async function isLoggedIn(context: BrowserContext, page: Page) {
+  if (isAuthBlockedUrl(page.url())) return false;
+  if (!(await hasAuthenticatedCookie(context))) return false;
+  return (
+    (await page.locator("input#username, input[name=session_key]").count()) === 0
+  );
+}
+
+async function waitForStablePage(page: Page, timeoutMs = 15000) {
+  const start = Date.now();
+  let previous = "";
+  let stableTicks = 0;
+  while (Date.now() - start < timeoutMs) {
+    await page.waitForTimeout(750);
+    const current = page.url();
+    if (current === previous) stableTicks++;
+    else stableTicks = 0;
+    if (stableTicks >= 3) return;
+    previous = current;
+  }
+}
+
 async function ensureLoggedIn(context: BrowserContext, page: Page) {
-  await page.goto("https://www.linkedin.com/feed/", {
-    waitUntil: "domcontentloaded",
-  });
+  if (
+    page.url() === "about:blank" ||
+    !page.url().startsWith("https://www.linkedin.com/")
+  ) {
+    await page.goto("https://www.linkedin.com/feed/", {
+      waitUntil: "domcontentloaded",
+    });
+  }
   await page.waitForTimeout(2500);
 
-  const isLoggedIn = async () => {
-    const u = page.url();
-    if (u.includes("/login") || u.includes("/authwall") || u.includes("/uas/"))
-      return false;
-    return (
-      (await page.locator("input#username, input[name=session_key]").count()) === 0
-    );
-  };
-
-  if (await isLoggedIn()) {
+  if (await isLoggedIn(context, page)) {
     console.log("[i] Sessão já autenticada (perfil reutilizado).");
     return;
   }
 
-  const interactive = Boolean(process.stdin.isTTY);
-  if (interactive) {
-    // rodando no terminal: espera ENTER
-    console.log(
-      "\n[login] Faça login na janela do navegador que abriu.\n" +
-        "        Quando o feed carregar, volte aqui e pressione ENTER.\n"
-    );
-    prompt("Pressione ENTER depois de logar...");
-  } else {
-    // rodando via servidor (sem terminal): espera você logar na janela do Chrome
-    console.log(
-      "[login] Faça login na janela do Chrome que abriu. Aguardando (até 5 min)…"
-    );
-    const start = Date.now();
-    while (Date.now() - start < 5 * 60 * 1000) {
-      await page.waitForTimeout(2500);
-      if (await isLoggedIn()) break;
+  console.log(
+    "[login] Conclua o login e qualquer checkpoint na janela do Chrome. " +
+      "Aguardando uma sessão autenticada (até 10 min)…"
+  );
+  const start = Date.now();
+  let lastState = "";
+  while (Date.now() - start < 10 * 60 * 1000) {
+    await page.waitForTimeout(2000);
+    const url = page.url();
+    const state = isAuthBlockedUrl(url) ? "checkpoint" : "login";
+    if (state !== lastState) {
+      if (state === "checkpoint") {
+        console.log(
+          "[login] Checkpoint detectado. Aprove no app/e-mail e espere o feed abrir nesta mesma janela."
+        );
+      }
+      lastState = state;
     }
-    if (!(await isLoggedIn())) {
-      throw new Error("Login não detectado a tempo. Rode de novo e faça login.");
+    if (await isLoggedIn(context, page)) {
+      await waitForStablePage(page);
+      if (await isLoggedIn(context, page)) {
+        console.log("[login] Sessão confirmada pelo cookie li_at; seguindo.");
+        return;
+      }
     }
-    console.log("[login] ok, seguindo.");
   }
+  throw new Error(
+    "Login não foi concluído: o cookie autenticado li_at não apareceu. " +
+      "Finalize o checkpoint na janela do LinkedIn e tente novamente."
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -296,6 +401,47 @@ async function gotoStable(page: Page, url: string, tries = 4) {
       throw e;
     }
   }
+}
+
+async function searchAndCollect(
+  context: BrowserContext,
+  page: Page,
+  searchUrl: string,
+  maxPosts: number
+) {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      console.log(`[i] Abrindo busca (tentativa ${attempt}/3)…`);
+      await gotoStable(page, searchUrl);
+      await waitForStablePage(page);
+
+      if (!(await isLoggedIn(context, page))) {
+        await ensureLoggedIn(context, page);
+        throw new NavigationInterruptedError(
+          "Sessão recuperada; a busca será reaberta."
+        );
+      }
+      if (!page.url().includes("/search/results/content")) {
+        throw new NavigationInterruptedError(
+          `LinkedIn desviou a busca para ${page.url()}.`
+        );
+      }
+
+      return await scrollAndCollect(page, maxPosts);
+    } catch (error) {
+      lastError = error;
+      if (!(error instanceof NavigationInterruptedError) || attempt === 3) {
+        throw error;
+      }
+      console.log(`[i] ${error.message} Recuperando navegação…`);
+      if (!(await isLoggedIn(context, page))) {
+        await ensureLoggedIn(context, page);
+      }
+      await page.waitForTimeout(1500);
+    }
+  }
+  throw lastError;
 }
 
 // ---------------------------------------------------------------------------
@@ -332,11 +478,15 @@ async function main() {
     const searchUrl =
       "https://www.linkedin.com/search/results/content/?" + params.toString();
 
-    console.log(`[i] Abrindo busca (query as-is, ${DATE_POSTED || "sem filtro de data"})...`);
-    await gotoStable(page, searchUrl);
-    await page.waitForTimeout(3000);
-
-    const all = await scrollAndCollect(page, MAX_POSTS);
+    console.log(
+      `[i] Preparando busca (query as-is, ${DATE_POSTED || "sem filtro de data"})...`
+    );
+    const all = await searchAndCollect(
+      context,
+      page,
+      searchUrl,
+      MAX_POSTS
+    );
     console.log(`[i] ${all.length} posts lidos da página.`);
 
     // se não achou nada, salva o HTML pra a gente ajustar os seletores
